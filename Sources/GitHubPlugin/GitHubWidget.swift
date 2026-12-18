@@ -280,14 +280,15 @@ public final class GitHubWidget: StatusBarWidget {
 
         if settings.toastOnReviewRequest {
             for pr in GitHubChanges.newReviewRequests(previousKeys: seenReviewKeys, current: allReview).prefix(3) {
+                let command = GitHubLinks.openShellCommand(pr.url)
                 ToastService.shared.post(ToastRequest(
                     title: "Review requested",
                     message: "\(pr.id) — \(pr.title)",
                     icon: "eye.fill",
                     level: .info,
                     duration: 10,
-                    actionLabel: "Open",
-                    actionShellCommand: "open '\(pr.url)'"
+                    actionLabel: command == nil ? nil : "Open",
+                    actionShellCommand: command
                 ))
             }
         }
@@ -295,14 +296,15 @@ public final class GitHubWidget: StatusBarWidget {
         if settings.toastOnReviewDecision {
             for change in GitHubChanges.decisionChanges(previous: seenDecisions, current: allMine).prefix(3) {
                 let approved = change.decision == .approved
+                let command = GitHubLinks.openShellCommand(change.pr.url)
                 ToastService.shared.post(ToastRequest(
                     title: approved ? "PR approved" : "Changes requested",
                     message: "\(change.pr.id) — \(change.pr.title)",
                     icon: approved ? "checkmark.circle.fill" : "exclamationmark.bubble.fill",
                     level: approved ? .success : .warning,
                     duration: 10,
-                    actionLabel: "Open",
-                    actionShellCommand: "open '\(change.pr.url)'"
+                    actionLabel: command == nil ? nil : "Open",
+                    actionShellCommand: command
                 ))
             }
         }
@@ -337,7 +339,7 @@ public final class GitHubWidget: StatusBarWidget {
             multiAccount: snapshots.count > 1,
             sectionOrder: settings.orderedSections,
             onOpenURL: { url in
-                Task { _ = try? await ShellCommand.run("open", arguments: [url]) }
+                Task { await GitHubLinks.open(url) }
             },
             onRefresh: { [weak self] in self?.refresh() },
             onMoveSection: { [weak self] section, direction in

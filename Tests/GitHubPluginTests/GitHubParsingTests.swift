@@ -215,6 +215,43 @@ struct ChangeDetectionTests {
     }
 }
 
+struct LinkTests {
+    @Test
+    func `opens only https URLs with a host`() {
+        #expect(GitHubLinks.isOpenable("https://github.com/o/r/pull/1"))
+        #expect(GitHubLinks.isOpenable("HTTPS://github.com/o/r/pull/1"))
+        #expect(!GitHubLinks.isOpenable("http://github.com/o/r/pull/1"))
+        #expect(!GitHubLinks.isOpenable("file:///Applications/Calculator.app"))
+        #expect(!GitHubLinks.isOpenable("x-apple.systempreferences:com.apple.preference"))
+        #expect(!GitHubLinks.isOpenable("https:///no-host"))
+        #expect(!GitHubLinks.isOpenable("-a Calculator"))
+        #expect(!GitHubLinks.isOpenable(""))
+    }
+
+    @Test
+    func `toast command has no action for a rejected URL`() {
+        #expect(GitHubLinks.openShellCommand("file:///etc/passwd") == nil)
+        #expect(GitHubLinks.openShellCommand("https://github.com/o/r/pull/1") == "/usr/bin/open 'https://github.com/o/r/pull/1'")
+    }
+
+    @Test
+    func `toast command passes a quote in the URL as one literal word`() throws {
+        let url = "https://github.com/o/r/pull/1?q=';id;'"
+        let command = try #require(GitHubLinks.openShellCommand(url))
+        // Run the same string through bash with printf in place of open to see the argv it gets.
+        let probe = command.replacingOccurrences(of: "/usr/bin/open ", with: "printf '%s\\n' ")
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/bash")
+        process.arguments = ["-c", probe]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        try process.run()
+        process.waitUntilExit()
+        let output = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        #expect(output == url + "\n")
+    }
+}
+
 struct SectionOrderTests {
     @Test
     func `default order is review then mine then notifications`() {

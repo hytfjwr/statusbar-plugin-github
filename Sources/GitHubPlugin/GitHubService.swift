@@ -237,3 +237,30 @@ enum GitHubChanges {
         }
     }
 }
+
+// MARK: - Opening Links
+
+enum GitHubLinks {
+    /// Only https pages are opened. The URLs come from gh/API output, and `open` would also
+    /// launch apps for other schemes (file:, custom URL schemes).
+    static func isOpenable(_ url: String) -> Bool {
+        guard let components = URLComponents(string: url),
+            components.scheme?.lowercased() == "https",
+            let host = components.host, !host.isEmpty
+        else { return false }
+        return true
+    }
+
+    /// Toast actions only take a shell string (run with `bash -c`), so the URL is passed as one
+    /// single-quoted word with any embedded quote escaped. `nil` when the URL is not openable.
+    static func openShellCommand(_ url: String) -> String? {
+        guard isOpenable(url) else { return nil }
+        return "/usr/bin/open '\(url.replacingOccurrences(of: "'", with: #"'\''"#))'"
+    }
+
+    /// Opens the page with an argv process: nothing in the URL is parsed by a shell.
+    static func open(_ url: String) async {
+        guard isOpenable(url) else { return }
+        _ = try? await ShellCommand.run("/usr/bin/open", arguments: [url])
+    }
+}
