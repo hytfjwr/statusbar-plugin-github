@@ -216,30 +216,11 @@ struct ChangeDetectionTests {
 }
 
 struct LinkTests {
-    @Test
-    func `opens only https URLs with a host`() {
-        #expect(GitHubLinks.isOpenable("https://github.com/o/r/pull/1"))
-        #expect(GitHubLinks.isOpenable("HTTPS://github.com/o/r/pull/1"))
-        #expect(!GitHubLinks.isOpenable("http://github.com/o/r/pull/1"))
-        #expect(!GitHubLinks.isOpenable("file:///Applications/Calculator.app"))
-        #expect(!GitHubLinks.isOpenable("x-apple.systempreferences:com.apple.preference"))
-        #expect(!GitHubLinks.isOpenable("https:///no-host"))
-        #expect(!GitHubLinks.isOpenable("-a Calculator"))
-        #expect(!GitHubLinks.isOpenable(""))
-    }
-
-    @Test
-    func `toast command has no action for a rejected URL`() {
-        #expect(GitHubLinks.openShellCommand("file:///etc/passwd") == nil)
-        #expect(GitHubLinks.openShellCommand("https://github.com/o/r/pull/1") == "/usr/bin/open 'https://github.com/o/r/pull/1'")
-    }
-
-    @Test
-    func `toast command passes a quote in the URL as one literal word`() throws {
-        let url = "https://github.com/o/r/pull/1?q=';id;'"
-        let command = try #require(GitHubLinks.openShellCommand(url))
-        // Run the same string through bash with printf in place of open to see the argv it gets.
-        let probe = command.replacingOccurrences(of: "/usr/bin/open ", with: "printf '%s\\n' ")
+    /// Runs a toast command through bash with printf in place of open, to see the argv it gets.
+    private func argv(of command: String) throws -> String {
+        let prefix = "/usr/bin/open "
+        #expect(command.hasPrefix(prefix))
+        let probe = "printf '%s\\n' " + command.dropFirst(prefix.count)
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/bash")
         process.arguments = ["-c", probe]
@@ -247,8 +228,77 @@ struct LinkTests {
         process.standardOutput = pipe
         try process.run()
         process.waitUntilExit()
-        let output = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        #expect(output == url + "\n")
+        return String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+    }
+
+    @Test
+    func `opens only https URLs on github.com`() {
+        #expect(GitHubLinks.openableURL("https://github.com/o/r/pull/1") == "https://github.com/o/r/pull/1")
+        #expect(GitHubLinks.openableURL("HTTPS://GitHub.com/o/r/pull/1") == "HTTPS://GitHub.com/o/r/pull/1")
+        #expect(GitHubLinks.openableURL("http://github.com/o/r/pull/1") == nil)
+        #expect(GitHubLinks.openableURL("file:///Applications/Calculator.app") == nil)
+        #expect(GitHubLinks.openableURL("x-apple.systempreferences:com.apple.preference") == nil)
+        #expect(GitHubLinks.openableURL("https:///no-host") == nil)
+        #expect(GitHubLinks.openableURL("-a Calculator") == nil)
+        #expect(GitHubLinks.openableURL("") == nil)
+    }
+
+    @Test
+    func `rejects a host other than github.com`() {
+        #expect(GitHubLinks.openableURL("https://example.com/o/r/pull/1") == nil)
+        #expect(GitHubLinks.openableURL("https://github.com.example.com/o/r") == nil)
+        #expect(GitHubLinks.openableURL("https://example.com@github.com/o/r") == nil)
+        #expect(GitHubLinks.openableURL("https://github.com:8443/o/r") == nil)
+        #expect(GitHubLinks.openShellCommand("https://example.com/o/r/pull/1") == nil)
+    }
+
+    @Test
+    func `rejects NUL and other control characters`() {
+        #expect(GitHubLinks.openableURL("https://github.com/o/r\u{0}/pull/1") == nil)
+        #expect(GitHubLinks.openableURL("https://github.com/o/r/pull/1?q=a\u{0}b") == nil)
+        #expect(GitHubLinks.openableURL("https://github.com/o/r/pull/1#a\u{0}b") == nil)
+        #expect(GitHubLinks.openableURL("https://github.com/o/r/pull/1\n;id") == nil)
+        #expect(GitHubLinks.openableURL("https://github.com/o/r/pull/1\u{7F}") == nil)
+        #expect(GitHubLinks.openableURL("https://github.com/o/r/pull/1\u{85}") == nil)
+        #expect(GitHubLinks.openShellCommand("https://github.com/o/r\u{0}/pull/1") == nil)
+    }
+
+    @Test
+    func `toast command has no action for a rejected URL`() {
+        #expect(GitHubLinks.openShellCommand("file:///etc/passwd") == nil)
+        #expect(GitHubLinks.openShellCommand("http://github.com/o/r/pull/1") == nil)
+        #expect(GitHubLinks.openShellCommand("https://github.com/o/r/pull/1") == "/usr/bin/open 'https://github.com/o/r/pull/1'")
+    }
+
+    @Test
+    func `toast command passes a quote in the URL as one encoded word`() throws {
+        let command = try #require(GitHubLinks.openShellCommand("https://github.com/o/r/pull/1?q=';id;'"))
+        let output = try argv(of: command)
+        #expect(output == "https://github.com/o/r/pull/1?q=%27;id;%27\n")
+    }
+
+    @Test
+    func `toast command encodes a quote followed by a combining mark`() throws {
+        let url = "https://github.com/o/r/pull/1?q='\u{301};id;'\u{301}"
+        let command = try #require(GitHubLinks.openShellCommand(url))
+        #expect(command.unicodeScalars.allSatisfy { $0.isASCII })
+        let output = try argv(of: command)
+        #expect(output == "https://github.com/o/r/pull/1?q=%27%CC%81;id;%27%CC%81\n")
+    }
+
+    @Test
+    func `toast command encodes a backslash`() throws {
+        let command = try #require(GitHubLinks.openShellCommand(#"https://github.com/o/r/pull/1?q=a\'b"#))
+        let output = try argv(of: command)
+        #expect(output == "https://github.com/o/r/pull/1?q=a%5C%27b\n")
+    }
+
+    @Test
+    func `shell word keeps a quote followed by a combining mark literal`() throws {
+        let value = "a'\u{301};id;'b"
+        let quoted = ShellQuoting.word(value)
+        let output = try argv(of: "/usr/bin/open " + quoted)
+        #expect(output == value + "\n")
     }
 }
 

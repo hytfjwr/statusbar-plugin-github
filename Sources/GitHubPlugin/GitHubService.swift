@@ -178,7 +178,7 @@ final class GitHubService: @unchecked Sendable {
     }
 
     private func shellQuote(_ value: String) -> String {
-        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        ShellQuoting.word(value)
     }
 }
 
@@ -238,29 +238,70 @@ enum GitHubChanges {
     }
 }
 
+// MARK: - Shell Quoting
+
+enum ShellQuoting {
+    /// One single-quoted shell word. Works per Unicode scalar: String's default comparison
+    /// treats an apostrophe followed by a combining mark as a different character, so
+    /// `replacingOccurrences` would leave it unescaped while bash still sees a quote.
+    static func word(_ value: String) -> String {
+        var quoted = "'"
+        for scalar in value.unicodeScalars {
+            if scalar == "'" {
+                quoted += #"'\''"#
+            } else {
+                quoted.unicodeScalars.append(scalar)
+            }
+        }
+        return quoted + "'"
+    }
+}
+
 // MARK: - Opening Links
 
 enum GitHubLinks {
-    /// Only https pages are opened. The URLs come from gh/API output, and `open` would also
-    /// launch apps for other schemes (file:, custom URL schemes).
-    static func isOpenable(_ url: String) -> Bool {
-        guard let components = URLComponents(string: url),
-            components.scheme?.lowercased() == "https",
-            let host = components.host, !host.isEmpty
-        else { return false }
-        return true
+    /// RFC 3986 unreserved and reserved characters, plus `%` for percent-encoded octets.
+    private static let allowedCharacters = Set(
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~:/?#[]@!$&'()*+,;=%".unicodeScalars
+    )
+
+    /// The URL in the form handed to `open`, or `nil` when it must not be opened. Only https
+    /// pages on github.com are opened: the URLs come from gh/API output, and `open` would also
+    /// launch apps for other schemes (file:, custom URL schemes). Control characters are
+    /// rejected outright (an embedded NUL makes Process raise an Objective-C exception that
+    /// takes the host down). The result is ASCII only, with `'` encoded as `%27`, so it can be
+    /// single-quoted for a shell without any escaping.
+    static func openableURL(_ string: String) -> String? {
+        guard !string.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }),
+            let url = URL(string: string, encodingInvalidCharacters: true),
+            url.scheme?.lowercased() == "https",
+            url.host(percentEncoded: false)?.lowercased() == "github.com",
+            url.user == nil, url.password == nil, url.port == nil
+        else { return nil }
+        // absoluteString percent-encodes non-ASCII and other characters a URL cannot hold.
+        let serialized = url.absoluteString
+        guard serialized.unicodeScalars.allSatisfy(allowedCharacters.contains) else { return nil }
+        var result = ""
+        for scalar in serialized.unicodeScalars {
+            if scalar == "'" {
+                result += "%27"
+            } else {
+                result.unicodeScalars.append(scalar)
+            }
+        }
+        return result
     }
 
-    /// Toast actions only take a shell string (run with `bash -c`), so the URL is passed as one
-    /// single-quoted word with any embedded quote escaped. `nil` when the URL is not openable.
+    /// Toast actions only take a shell string (run with `bash -c`), so the validated URL is
+    /// passed as one single-quoted word. `nil` when the URL is not openable.
     static func openShellCommand(_ url: String) -> String? {
-        guard isOpenable(url) else { return nil }
-        return "/usr/bin/open '\(url.replacingOccurrences(of: "'", with: #"'\''"#))'"
+        guard let safe = openableURL(url) else { return nil }
+        return "/usr/bin/open \(ShellQuoting.word(safe))"
     }
 
     /// Opens the page with an argv process: nothing in the URL is parsed by a shell.
     static func open(_ url: String) async {
-        guard isOpenable(url) else { return }
-        _ = try? await ShellCommand.run("/usr/bin/open", arguments: [url])
+        guard let safe = openableURL(url) else { return }
+        _ = try? await ShellCommand.run("/usr/bin/open", arguments: [safe])
     }
 }
