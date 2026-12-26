@@ -39,7 +39,7 @@ hytfjwr/statusbar-plugin-github
 | Review Requested | GraphQL search `is:pr is:open (review-requested:<login> OR team-review-requested:<login>)` |
 | Notifications | `GET /notifications` (unread) |
 
-Each account is queried with its own token (`gh auth token -u <login>`), so non-active `gh` accounts work too.
+Each account is queried with its own token, so non-active `gh` accounts work too. The plugin reads the token once with `gh auth token -u <login>` and keeps it in memory only. It reads it again when GitHub rejects the token (401) or when the accounts signed in to `gh` change.
 
 ## Settings
 
