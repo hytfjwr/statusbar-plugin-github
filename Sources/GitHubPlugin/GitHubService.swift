@@ -11,8 +11,8 @@ enum GitHubServiceError: Error, Equatable {
     case notificationsUnsupported
 }
 
-/// Wraps the `gh` CLI. All data comes from the GitHub GraphQL API (search) and
-/// the REST notifications endpoint, scoped per authenticated account.
+/// Lists the accounts signed in to the `gh` CLI and fetches their data from the GitHub GraphQL
+/// API (search) and the REST notifications endpoint, each account with its own token.
 final class GitHubService: @unchecked Sendable {
     private static let graphQLQuery = """
         query($authoredQ: String!, $reviewQ: String!) {
@@ -32,6 +32,14 @@ final class GitHubService: @unchecked Sendable {
         }
         """
 
+    private static let notificationsPath = "notifications?per_page=50"
+
+    private let api: GitHubAPIClient
+
+    init(api: GitHubAPIClient = GitHubAPIClient()) {
+        self.api = api
+    }
+
     // MARK: - Accounts
 
     /// All github.com accounts authenticated in `gh`, active account first.
@@ -49,17 +57,18 @@ final class GitHubService: @unchecked Sendable {
     func fetchPullRequests(account: String) async throws -> (my: [GitHubPullRequest], review: [GitHubPullRequest]) {
         let authoredQ = "is:pr is:open author:\(account)"
         let reviewQ = "is:pr is:open review-requested:\(account) OR is:pr is:open team-review-requested:\(account)"
-        let output = try await authed(account) {
-            "gh api graphql -f query=\(shellQuote(Self.graphQLQuery)) -f authoredQ=\(shellQuote(authoredQ)) -f reviewQ=\(shellQuote(reviewQ))"
+        let response = try await api.graphQL(
+            query: Self.graphQLQuery,
+            variables: ["authoredQ": authoredQ, "reviewQ": reviewQ],
+            account: account
+        )
+        guard response.status == 200 else {
+            throw GitHubServiceError.fetchFailed("HTTP \(response.status)")
         }
-
-        guard let data = output.data(using: .utf8) else {
-            throw GitHubServiceError.fetchFailed("empty response")
-        }
-        let response = try JSONDecoder().decode(SearchResponseDTO.self, from: data)
-        guard let searchData = response.data else {
-            let message = response.errors?.first?.message ?? "no data"
-            throw GitHubServiceError.fetchFailed(message)
+        let result = try JSONDecoder().decode(SearchResponseDTO.self, from: response.body)
+        // Any error fails the whole fetch, even with partial data, as `gh api graphql` does.
+        guard result.errors?.isEmpty ?? true, let searchData = result.data else {
+            throw GitHubServiceError.fetchFailed(result.errors?.first?.message ?? "no data")
         }
 
         let my = searchData.authored.nodes.compactMap { $0 }.map { GitHubMapping.pullRequest($0, account: account) }
@@ -71,21 +80,13 @@ final class GitHubService: @unchecked Sendable {
     }
 
     func fetchNotifications(account: String) async throws -> [GitHubNotification] {
-        let result = try await authedResult(account) {
-            "gh api 'notifications?per_page=50'"
+        switch try await pollNotifications(account: account, etag: nil) {
+        case let .changed(notifications, _):
+            return notifications
+        case .unchanged:
+            // 304 only answers a conditional request.
+            throw GitHubServiceError.fetchFailed("HTTP 304")
         }
-        guard result.exitCode == 0 else {
-            if result.stderr.contains("404") || result.stdout.contains("HTTP 404") {
-                throw GitHubServiceError.notificationsUnsupported
-            }
-            throw GitHubServiceError.fetchFailed(result.stderr.components(separatedBy: "\n").first ?? "request failed")
-        }
-        guard let data = result.stdout.data(using: .utf8) else {
-            throw GitHubServiceError.fetchFailed("empty response")
-        }
-        return try JSONDecoder().decode([NotificationDTO].self, from: data)
-            .filter(\.unread)
-            .map { GitHubMapping.notification($0, account: account) }
     }
 
     enum NotificationPoll {
@@ -96,41 +97,21 @@ final class GitHubService: @unchecked Sendable {
     }
 
     /// Conditional poll: sends If-None-Match with the stored ETag.
-    /// `gh api -i` prints headers + body on stdout for any status, so we parse
-    /// the status line rather than relying on the exit code.
     func pollNotifications(account: String, etag: String?) async throws -> NotificationPoll {
-        var header = ""
-        if let etag {
-            header = " -H \(shellQuote("If-None-Match: \(etag)"))"
-        }
-        let result = try await authedResult(account) {
-            "gh api 'notifications?per_page=50' -i\(header)"
-        }
-        let output = result.stdout
-        if result.stderr.contains("404") || output.hasPrefix("HTTP/2.0 404") || output.hasPrefix("HTTP/1.1 404") {
-            throw GitHubServiceError.notificationsUnsupported
-        }
-        if output.contains("HTTP/2.0 304") || output.contains("HTTP/1.1 304") {
+        let response = try await api.get(Self.notificationsPath, etag: etag, account: account)
+        switch response.status {
+        case 200:
+            let notifications = try JSONDecoder().decode([NotificationDTO].self, from: response.body)
+                .filter(\.unread)
+                .map { GitHubMapping.notification($0, account: account) }
+            return .changed(notifications: notifications, etag: response.etag)
+        case 304:
             return .unchanged
+        case 404:
+            throw GitHubServiceError.notificationsUnsupported
+        default:
+            throw GitHubServiceError.fetchFailed("HTTP \(response.status)")
         }
-        guard output.contains("HTTP/2.0 200") || output.contains("HTTP/1.1 200") else {
-            throw GitHubServiceError.fetchFailed(result.stderr.components(separatedBy: "\n").first ?? "request failed")
-        }
-        let headerEnd = output.range(of: "\n\n") ?? output.range(of: "\r\n\r\n")
-        let (headers, body) = headerEnd.map {
-            (String(output[..<$0.lowerBound]), String(output[$0.upperBound...]))
-        } ?? ("", output)
-        let newETag = headers
-            .components(separatedBy: "\n")
-            .first { $0.lowercased().hasPrefix("etag:") }
-            .map { $0.dropFirst(5).trimmingCharacters(in: .whitespacesAndNewlines) }
-        guard let data = body.data(using: .utf8) else {
-            throw GitHubServiceError.fetchFailed("empty response")
-        }
-        let notifications = try JSONDecoder().decode([NotificationDTO].self, from: data)
-            .filter(\.unread)
-            .map { GitHubMapping.notification($0, account: account) }
-        return .changed(notifications: notifications, etag: newETag)
     }
 
     /// Fetch a full snapshot for one account. Section-level failures degrade to
@@ -155,30 +136,6 @@ final class GitHubService: @unchecked Sendable {
             }
         }
         return snapshot
-    }
-
-    // MARK: - Shell Helpers
-
-    /// Run a command with `GH_TOKEN` resolved for the given account so the plugin
-    /// works with non-active gh accounts too.
-    private func authed(_ account: String, command: () -> String) async throws -> String {
-        let tokenExpr = "$(gh auth token -u \(shellQuote(account)) -h github.com)"
-        return try await ShellCommand.run(
-            "GH_TOKEN=\(tokenExpr) \(command())",
-            timeout: 15
-        )
-    }
-
-    private func authedResult(_ account: String, command: () -> String) async throws -> ShellCommandResult {
-        let tokenExpr = "$(gh auth token -u \(shellQuote(account)) -h github.com)"
-        return try await ShellCommand.runWithResult(
-            "GH_TOKEN=\(tokenExpr) \(command())",
-            timeout: 15
-        )
-    }
-
-    private func shellQuote(_ value: String) -> String {
-        ShellQuoting.word(value)
     }
 }
 
