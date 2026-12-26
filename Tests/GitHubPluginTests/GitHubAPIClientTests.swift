@@ -4,7 +4,7 @@ import os
 import Testing
 
 /// A stand-in for `gh auth token` and api.github.com. Only `validTokens` are accepted.
-private final class FakeGitHub: Sendable {
+final class FakeGitHub: Sendable {
     struct State {
         /// What `gh auth token -u <login>` prints.
         var tokens: [String: String] = [:]
