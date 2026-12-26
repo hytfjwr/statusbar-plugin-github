@@ -16,11 +16,11 @@ public final class GitHubWidget: StatusBarWidget {
 
     public var subscribedEvents: [String] { ["refresh"] }
 
-    private let service = GitHubService()
+    private let service: GitHubService
     private var timer: AnyCancellable?
     private var popupPanel: PopupPanel?
 
-    private var snapshots: [AccountSnapshot] = []
+    private(set) var snapshots: [AccountSnapshot] = []
     private var ghAvailable = true
     private var loadError: String?
     private var fetching = false
@@ -55,7 +55,14 @@ public final class GitHubWidget: StatusBarWidget {
         !ghAvailable || loadError != nil || snapshots.contains { $0.error != nil }
     }
 
-    public init() {}
+    public convenience init() {
+        self.init(service: GitHubService(), snapshots: [])
+    }
+
+    init(service: GitHubService, snapshots: [AccountSnapshot]) {
+        self.service = service
+        self.snapshots = snapshots
+    }
 
     public func start() {
         refresh()
@@ -223,7 +230,18 @@ public final class GitHubWidget: StatusBarWidget {
         }
     }
 
-    private func pollNotifications(_ needPR: inout Bool) async {
+    /// Applies `change` to one snapshot and stores it only when the content differs. Writing
+    /// through `snapshots[index]` notifies observers even for equal values, and every
+    /// notification redraws the whole bar.
+    private func updateSnapshot(at index: Int, _ change: (inout AccountSnapshot) -> Void) {
+        var updated = snapshots[index]
+        change(&updated)
+        if updated != snapshots[index] {
+            snapshots[index] = updated
+        }
+    }
+
+    func pollNotifications(_ needPR: inout Bool) async {
         for i in snapshots.indices {
             let login = snapshots[i].login
             do {
@@ -238,11 +256,13 @@ public final class GitHubWidget: StatusBarWidget {
                     }) {
                         needPR = true
                     }
-                    snapshots[i].notifications = notifications
-                    snapshots[i].notificationsUnsupported = false
+                    updateSnapshot(at: i) {
+                        $0.notifications = notifications
+                        $0.notificationsUnsupported = false
+                    }
                 }
             } catch GitHubServiceError.notificationsUnsupported {
-                snapshots[i].notificationsUnsupported = true
+                updateSnapshot(at: i) { $0.notificationsUnsupported = true }
             } catch {
                 logger.debug("pollNotifications(\(login)) failed: \(error.localizedDescription)")
             }
@@ -250,17 +270,19 @@ public final class GitHubWidget: StatusBarWidget {
     }
 
     /// Refetch PR data per account, preserving notifications and scope flags.
-    private func fetchPullRequests() async {
+    func fetchPullRequests() async {
         for i in snapshots.indices {
             let login = snapshots[i].login
             do {
                 let prs = try await service.fetchPullRequests(account: login)
-                snapshots[i].myPRs = prs.my
-                snapshots[i].reviewPRs = prs.review
-                snapshots[i].error = nil
+                updateSnapshot(at: i) {
+                    $0.myPRs = prs.my
+                    $0.reviewPRs = prs.review
+                    $0.error = nil
+                }
             } catch {
                 logger.debug("fetchPullRequests(\(login)) failed: \(error.localizedDescription)")
-                snapshots[i].error = error.localizedDescription
+                updateSnapshot(at: i) { $0.error = error.localizedDescription }
             }
         }
         processToasts(snapshots)
